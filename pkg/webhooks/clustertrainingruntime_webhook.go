@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -33,13 +34,17 @@ import (
 )
 
 type ClusterTrainingRuntimeWebhook struct {
-	runtimes map[string]runtime.Runtime
+	runtimes             map[string]runtime.Runtime
+	secretAccessReviewer secretAccessReviewer
 }
 
 func setupWebhookForClusterTrainingRuntime(mgr ctrl.Manager, run map[string]runtime.Runtime) error {
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(&trainer.ClusterTrainingRuntime{}).
-		WithValidator(&ClusterTrainingRuntimeWebhook{runtimes: run}).
+		WithValidator(&ClusterTrainingRuntimeWebhook{
+			runtimes:             run,
+			secretAccessReviewer: &subjectAccessReviewer{client: mgr.GetClient()},
+		}).
 		Complete()
 }
 
@@ -59,14 +64,30 @@ func (w *ClusterTrainingRuntimeWebhook) ValidateCreate(ctx context.Context, obj 
 			constants.RuntimeDeprecationPolicyURL,
 		))
 	}
-	return warnings, validateReplicatedJobs(clTrainingRuntime.Spec.Template.Spec.ReplicatedJobs).ToAggregate()
+	if errors := validateReplicatedJobs(clTrainingRuntime.Spec.Template.Spec.ReplicatedJobs); len(errors) > 0 {
+		return warnings, errors.ToAggregate()
+	}
+	return warnings, validateSecretKeyRefAccess(
+		ctx,
+		w.secretAccessReviewer,
+		"",
+		secretReferenceSource{value: clTrainingRuntime.Spec, path: field.NewPath("spec")},
+	).ToAggregate()
 }
 
 func (w *ClusterTrainingRuntimeWebhook) ValidateUpdate(ctx context.Context, oldObj apiruntime.Object, newObj apiruntime.Object) (admission.Warnings, error) {
 	clTrainingRuntimeNew := newObj.(*trainer.ClusterTrainingRuntime)
 	log := ctrl.LoggerFrom(ctx).WithName("clustertrainingruntime-webhook")
 	log.V(5).Info("Validating update", "clusterTrainingRuntime", klog.KObj(clTrainingRuntimeNew))
-	return nil, validateReplicatedJobs(clTrainingRuntimeNew.Spec.Template.Spec.ReplicatedJobs).ToAggregate()
+	if errors := validateReplicatedJobs(clTrainingRuntimeNew.Spec.Template.Spec.ReplicatedJobs); len(errors) > 0 {
+		return nil, errors.ToAggregate()
+	}
+	return nil, validateSecretKeyRefAccess(
+		ctx,
+		w.secretAccessReviewer,
+		"",
+		secretReferenceSource{value: clTrainingRuntimeNew.Spec, path: field.NewPath("spec")},
+	).ToAggregate()
 }
 
 func (w *ClusterTrainingRuntimeWebhook) ValidateDelete(context.Context, apiruntime.Object) (admission.Warnings, error) {

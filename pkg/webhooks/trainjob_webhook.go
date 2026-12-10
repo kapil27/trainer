@@ -22,10 +22,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -35,13 +38,19 @@ import (
 )
 
 type TrainJobWebhook struct {
-	runtimes map[string]runtime.Runtime
+	runtimes             map[string]runtime.Runtime
+	client               client.Client
+	secretAccessReviewer secretAccessReviewer
 }
 
 func setupWebhookForTrainJob(mgr ctrl.Manager, run map[string]runtime.Runtime) error {
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(&trainer.TrainJob{}).
-		WithValidator(&TrainJobWebhook{runtimes: run}).
+		WithValidator(&TrainJobWebhook{
+			runtimes:             run,
+			client:               mgr.GetClient(),
+			secretAccessReviewer: &subjectAccessReviewer{client: mgr.GetClient()},
+		}).
 		Complete()
 }
 
@@ -67,7 +76,13 @@ func (w *TrainJobWebhook) ValidateCreate(ctx context.Context, obj apiruntime.Obj
 		return nil, fmt.Errorf("unsupported runtime: %s", runtimeRefGK)
 	}
 	warnings, errors := runtime.ValidateObjects(ctx, nil, trainJob)
-	return warnings, errors.ToAggregate()
+	if len(errors) > 0 {
+		return warnings, errors.ToAggregate()
+	}
+	if errors := w.validateSecretAccess(ctx, trainJob); len(errors) > 0 {
+		return warnings, errors.ToAggregate()
+	}
+	return warnings, nil
 }
 
 func (w *TrainJobWebhook) ValidateUpdate(ctx context.Context, oldObj apiruntime.Object, newObj apiruntime.Object) (admission.Warnings, error) {
@@ -89,11 +104,46 @@ func (w *TrainJobWebhook) ValidateUpdate(ctx context.Context, oldObj apiruntime.
 		return nil, fmt.Errorf("unsupported runtime: %s", runtimeRefGK)
 	}
 	warnings, errors := runtime.ValidateObjects(ctx, oldTrainJob, newTrainJob)
-	return warnings, errors.ToAggregate()
+	if len(errors) > 0 {
+		return warnings, errors.ToAggregate()
+	}
+	if errors := w.validateSecretAccess(ctx, newTrainJob); len(errors) > 0 {
+		return warnings, errors.ToAggregate()
+	}
+	return warnings, nil
 }
 
 func (w *TrainJobWebhook) ValidateDelete(context.Context, apiruntime.Object) (admission.Warnings, error) {
 	return nil, nil
+}
+
+func (w *TrainJobWebhook) validateSecretAccess(ctx context.Context, trainJob *trainer.TrainJob) field.ErrorList {
+	sources := []secretReferenceSource{{value: trainJob.Spec, path: field.NewPath("spec")}}
+	runtimePath := field.NewPath("spec", "runtimeRef")
+
+	if w.client == nil {
+		return field.ErrorList{field.InternalError(runtimePath, fmt.Errorf("Kubernetes client is not configured"))}
+	}
+
+	switch ptr.Deref(trainJob.Spec.RuntimeRef.Kind, trainer.ClusterTrainingRuntimeKind) {
+	case trainer.TrainingRuntimeKind:
+		runtime := &trainer.TrainingRuntime{}
+		if err := w.client.Get(ctx, types.NamespacedName{
+			Namespace: trainJob.Namespace,
+			Name:      trainJob.Spec.RuntimeRef.Name,
+		}, runtime); err != nil {
+			return field.ErrorList{field.InternalError(runtimePath, fmt.Errorf("get referenced TrainingRuntime: %w", err))}
+		}
+		sources = append(sources, secretReferenceSource{value: runtime.Spec, path: runtimePath})
+	case trainer.ClusterTrainingRuntimeKind:
+		runtime := &trainer.ClusterTrainingRuntime{}
+		if err := w.client.Get(ctx, types.NamespacedName{Name: trainJob.Spec.RuntimeRef.Name}, runtime); err != nil {
+			return field.ErrorList{field.InternalError(runtimePath, fmt.Errorf("get referenced ClusterTrainingRuntime: %w", err))}
+		}
+		sources = append(sources, secretReferenceSource{value: runtime.Spec, path: runtimePath})
+	}
+
+	return validateSecretKeyRefAccess(ctx, w.secretAccessReviewer, trainJob.Namespace, sources...)
 }
 
 func validatePodTemplateOverridesSecurity(trainJob *trainer.TrainJob) field.ErrorList {

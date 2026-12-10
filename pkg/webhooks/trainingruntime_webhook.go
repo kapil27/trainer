@@ -48,13 +48,17 @@ var (
 )
 
 type TrainingRuntimeWebhook struct {
-	runtimes map[string]runtime.Runtime
+	runtimes             map[string]runtime.Runtime
+	secretAccessReviewer secretAccessReviewer
 }
 
 func setupWebhookForTrainingRuntime(mgr ctrl.Manager, run map[string]runtime.Runtime) error {
 	return ctrl.NewWebhookManagedBy(mgr).
 		For(&trainer.TrainingRuntime{}).
-		WithValidator(&TrainingRuntimeWebhook{runtimes: run}).
+		WithValidator(&TrainingRuntimeWebhook{
+			runtimes:             run,
+			secretAccessReviewer: &subjectAccessReviewer{client: mgr.GetClient()},
+		}).
 		Complete()
 }
 
@@ -66,7 +70,15 @@ func (w *TrainingRuntimeWebhook) ValidateCreate(ctx context.Context, obj apirunt
 	trainingRuntime := obj.(*trainer.TrainingRuntime)
 	log := ctrl.LoggerFrom(ctx).WithName("trainingruntime-webhook")
 	log.V(5).Info("Validating create", "trainingRuntime", klog.KObj(trainingRuntime))
-	return nil, validateReplicatedJobs(trainingRuntime.Spec.Template.Spec.ReplicatedJobs).ToAggregate()
+	if errors := validateReplicatedJobs(trainingRuntime.Spec.Template.Spec.ReplicatedJobs); len(errors) > 0 {
+		return nil, errors.ToAggregate()
+	}
+	return nil, validateSecretKeyRefAccess(
+		ctx,
+		w.secretAccessReviewer,
+		trainingRuntime.Namespace,
+		secretReferenceSource{value: trainingRuntime.Spec, path: field.NewPath("spec")},
+	).ToAggregate()
 }
 
 func validateReplicatedJobs(rJobs []jobsetv1alpha2.ReplicatedJob) field.ErrorList {
@@ -110,8 +122,14 @@ func validateReplicatedJobs(rJobs []jobsetv1alpha2.ReplicatedJob) field.ErrorLis
 	return allErrs
 }
 
-func (w *TrainingRuntimeWebhook) ValidateUpdate(context.Context, apiruntime.Object, apiruntime.Object) (admission.Warnings, error) {
-	return nil, nil
+func (w *TrainingRuntimeWebhook) ValidateUpdate(ctx context.Context, _ apiruntime.Object, newObj apiruntime.Object) (admission.Warnings, error) {
+	trainingRuntime := newObj.(*trainer.TrainingRuntime)
+	return nil, validateSecretKeyRefAccess(
+		ctx,
+		w.secretAccessReviewer,
+		trainingRuntime.Namespace,
+		secretReferenceSource{value: trainingRuntime.Spec, path: field.NewPath("spec")},
+	).ToAggregate()
 }
 
 func (w *TrainingRuntimeWebhook) ValidateDelete(context.Context, apiruntime.Object) (admission.Warnings, error) {

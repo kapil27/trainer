@@ -18,10 +18,12 @@ package webhooks
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/klog/v2/ktesting"
 	"k8s.io/utils/ptr"
@@ -105,13 +107,15 @@ func TestValidateCreate(t *testing.T) {
 			if tc.clusterTrainingRuntime != nil {
 				clientBuilder = clientBuilder.WithObjects(tc.clusterTrainingRuntime)
 			}
-			runtimes, err := runtimecore.New(context.Background(), clientBuilder.Build(), testingutil.AsIndex(clientBuilder))
+			k8sClient := clientBuilder.Build()
+			runtimes, err := runtimecore.New(context.Background(), k8sClient, testingutil.AsIndex(clientBuilder))
 			if err != nil {
 				t.Fatal(err)
 			}
 
 			validator := &TrainJobWebhook{
 				runtimes: runtimes,
+				client:   k8sClient,
 			}
 
 			warnings, err := validator.ValidateCreate(ctx, tc.obj)
@@ -122,5 +126,48 @@ func TestValidateCreate(t *testing.T) {
 				t.Errorf("Unexpected error from ValidateCreate (-want, +got): %s", diff)
 			}
 		})
+	}
+}
+
+func TestValidateCreateChecksReferencedRuntimeSecretAccess(t *testing.T) {
+	ctx := admissionContext("alice")
+
+	secretEnv := corev1.EnvVar{
+		Name: "TOKEN",
+		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "runtime-secret"},
+			Key:                  "token",
+		}},
+	}
+	jobSet := testingutil.MakeJobSetWrapper("", "").
+		Env(constants.Node, constants.Node, secretEnv).
+		Obj()
+	clusterRuntime := testingutil.MakeClusterTrainingRuntimeWrapper("test-runtime").
+		RuntimeSpec(trainer.TrainingRuntimeSpec{
+			Template: trainer.JobSetTemplateSpec{Spec: jobSet.Spec},
+		}).
+		Obj()
+	clientBuilder := testingutil.NewClientBuilder().WithObjects(clusterRuntime)
+	k8sClient := clientBuilder.Build()
+	runtimes, err := runtimecore.New(context.Background(), k8sClient, testingutil.AsIndex(clientBuilder))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer := &fakeSecretAccessReviewer{allowed: map[string]bool{"runtime-secret": false}}
+	validator := &TrainJobWebhook{
+		runtimes:             runtimes,
+		client:               k8sClient,
+		secretAccessReviewer: reviewer,
+	}
+	trainJob := testingutil.MakeTrainJobWrapper("team-a", "test-job").
+		RuntimeRef(trainer.SchemeGroupVersion.WithKind(trainer.ClusterTrainingRuntimeKind), clusterRuntime.Name).
+		Obj()
+
+	_, err = validator.ValidateCreate(ctx, trainJob)
+	if err == nil || !strings.Contains(err.Error(), "runtime-secret") {
+		t.Fatalf("expected runtime Secret access denial, got %v", err)
+	}
+	if len(reviewer.reviewed) != 1 || reviewer.reviewed[0] != "runtime-secret" {
+		t.Fatalf("expected runtime-secret to be reviewed, got %v", reviewer.reviewed)
 	}
 }
